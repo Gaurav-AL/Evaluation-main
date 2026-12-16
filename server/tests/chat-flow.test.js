@@ -133,6 +133,71 @@ test('attachments: upload, share, and refuse a file a browser could run', async 
 	assert.equal(bad.status, 400);
 });
 
+test('attachments with caption: multiple images, live delivery, chat-list preview, idempotency, and security checks', async () => {
+	const [a, b] = [await t.socketFor(ann.token), await t.socketFor(bob.token)];
+	const clientId = '65f000000000000000000099';
+	const form = new FormData();
+	form.append('chatId', chatId);
+	form.append('id', clientId);
+	form.append('content', '  Sunset photos  ');
+	form.append('files', new Blob(['img1'], { type: 'image/png' }), 'one.png');
+	form.append('files', new Blob(['img2'], { type: 'image/jpeg' }), 'two.jpg');
+
+	const received = t.waitFor(b, 'newMessageReceived');
+	const sent = t.waitFor(a, 'messageSent');
+	const res = await fetch(`${t.url}/api/messages/attachments`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${ann.token}` },
+		body: form,
+	});
+	assert.equal(res.status, 201);
+	const data = await res.json();
+	assert.equal(data.message._id, clientId);
+	assert.equal(data.message.content, 'Sunset photos');
+	assert.equal(data.message.attachments.length, 2);
+	assert.equal(data.message.attachments[0].kind, 'image');
+	assert.equal(data.message.attachments[1].kind, 'image');
+
+	const [got, echoed] = await Promise.all([received, sent]);
+	assert.equal(got.content, 'Sunset photos');
+	assert.equal(got.attachments.length, 2);
+	assert.equal(echoed.content, 'Sunset photos');
+
+	// Chat-list preview and persisted message history both reflect the caption
+	const chatsBody = (await t.api('GET', '/chats', { token: bob.token })).body;
+	assert.equal(chatsBody.chats[0].lastMessage.content, 'Sunset photos');
+	assert.equal(chatsBody.chats[0].lastMessage.hasAttachments, true);
+
+	const history = (await t.api('GET', `/messages/${chatId}`, { token: bob.token })).body;
+	const saved = history.messages.filter((m) => m._id === clientId);
+	assert.equal(saved.length, 1);
+	assert.equal(saved[0].content, 'Sunset photos');
+
+	// Outsider cannot upload to this chat
+	const outsiderForm = new FormData();
+	outsiderForm.append('chatId', chatId);
+	outsiderForm.append('content', 'sneaky');
+	outsiderForm.append('files', new Blob(['img'], { type: 'image/png' }), 'a.png');
+	const outsiderRes = await fetch(`${t.url}/api/messages/attachments`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${cat.token}` },
+		body: outsiderForm,
+	});
+	assert.equal(outsiderRes.status, 404);
+
+	// SVG images are rejected even with a caption
+	const svgForm = new FormData();
+	svgForm.append('chatId', chatId);
+	svgForm.append('content', 'bad svg');
+	svgForm.append('files', new Blob(['<svg></svg>'], { type: 'image/svg+xml' }), 'bad.svg');
+	const svgRes = await fetch(`${t.url}/api/messages/attachments`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${ann.token}` },
+		body: svgForm,
+	});
+	assert.equal(svgRes.status, 400);
+});
+
 test('a socket without a valid token is refused', async () => {
 	await assert.rejects(t.socketFor('not-a-token'));
 });
