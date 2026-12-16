@@ -8,6 +8,8 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from '~/components/ui
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '~/components/ui/dropdown-menu';
 import { Skeleton } from '~/components/ui/skeleton';
 import { ChatComposer, composerActionClass, composerIconClass } from '~/components/chat-composer';
+import { ImageCluster } from '~/components/ImageCluster';
+import { ImagePreviewDialog, type StagedImage } from '~/components/ImagePreviewDialog';
 import LinkifiedText from '~/components/LinkifiedText';
 import RenderAttachment from '~/components/RenderAttachment';
 import { useAuth } from '~/context/AuthContext';
@@ -163,12 +165,69 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	// Stop the microphone if the page closes mid-recording
 	useEffect(() => () => releaseMicrophone(), []);
 
-	// ---- Files: picked from the menu (sent at once) or pasted (staged until Send) ----
+	// ---- Files: images open in a large preview with caption; videos/docs send at once; pasted non-images stage inline ----
+	const [stagedImages, setStagedImages] = useState<StagedImage[]>([]);
+	const [imageCaption, setImageCaption] = useState('');
+	const [sendingImages, setSendingImages] = useState(false);
+	const stagedImagesRef = useRef<StagedImage[]>([]);
+	stagedImagesRef.current = stagedImages;
+
+	useEffect(
+		() => () => {
+			stagedImagesRef.current.forEach((img) => URL.revokeObjectURL(img.preview));
+		},
+		[]
+	);
+
+	const stageImages = (files: File[]) => {
+		if (!files.length) return;
+		const room = Math.max(0, MAX_STAGED - stagedImages.length);
+		if (files.length > room) toast.info(`You can send up to ${MAX_STAGED} photos at a time.`);
+		const added = files.slice(0, room).map((file) => ({
+			id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+			file,
+			preview: URL.createObjectURL(file),
+		}));
+		if (added.length) setStagedImages((prev) => [...prev, ...added]);
+	};
+
+	const removeStagedImage = (id: string) => {
+		const gone = stagedImages.find((img) => img.id === id);
+		if (gone) URL.revokeObjectURL(gone.preview);
+		setStagedImages((prev) => {
+			const next = prev.filter((img) => img.id !== id);
+			if (next.length === 0) setImageCaption('');
+			return next;
+		});
+	};
+
+	const closeImagePreview = () => {
+		stagedImages.forEach((img) => URL.revokeObjectURL(img.preview));
+		setStagedImages([]);
+		setImageCaption('');
+	};
+
+	const sendStagedImages = async () => {
+		if (!stagedImages.length || sendingImages) return;
+		setSendingImages(true);
+		const ok = await sendFiles(
+			stagedImages.map((img) => img.file),
+			'Images',
+			imageCaption
+		);
+		setSendingImages(false);
+		if (ok) closeImagePreview();
+	};
+
 	const [stagedFiles, setStagedFiles] = useState<{ id: string; file: File; preview: string | null }[]>([]);
 
 	const fileChangeHandler = (e: React.ChangeEvent<HTMLInputElement>, key: string) => {
 		const files = e.target?.files ? Array.from(e.target.files) : [];
 		e.target.value = '';
+		if (key === 'Images') {
+			stageImages(files);
+			return;
+		}
 		sendFiles(files, key);
 	};
 
@@ -176,6 +235,10 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		const files = Array.from(e.clipboardData?.files || []);
 		if (files.length === 0) return;
 		e.preventDefault();
+		if (files.every((f) => f.type.startsWith('image/')) && stagedFiles.length === 0) {
+			stageImages(files);
+			return;
+		}
 		const room = Math.max(0, MAX_STAGED - stagedFiles.length);
 		if (files.length > room) toast.info(`You can send up to ${MAX_STAGED} files at a time.`);
 		const added = files.slice(0, room).map((file) => ({
@@ -301,11 +364,25 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 													<path d='M10 0.5 H0.9 L8.5 12' fill='none' stroke='#E5E7EB' strokeWidth='1' />
 												</svg>
 											))}
-										{msg.attachments?.map((attachment, index) => (
-											<div className='mb-2 max-w-[100%]' key={index}>
-												<RenderAttachment file={fileFormat(attachment.url, attachment.kind)} url={fileUrl(attachment.url)} name={attachment.name} />
-											</div>
-										))}
+										{(() => {
+											const list = msg.attachments || [];
+											const images = list.filter((a) => fileFormat(a.url, a.kind) === 'image');
+											const others = list.filter((a) => fileFormat(a.url, a.kind) !== 'image');
+											return (
+												<>
+													{images.length > 0 && (
+														<div className='mb-2 max-w-[100%]'>
+															<ImageCluster images={images.map((a) => ({ url: fileUrl(a.url), name: a.name }))} />
+														</div>
+													)}
+													{others.map((attachment, index) => (
+														<div className='mb-2 max-w-[100%]' key={index}>
+															<RenderAttachment file={fileFormat(attachment.url, attachment.kind)} url={fileUrl(attachment.url)} name={attachment.name} />
+														</div>
+													))}
+												</>
+											);
+										})()}
 										{/* A very long word (or link) breaks inside the bubble instead of running out of it */}
 										{msg.content && <LinkifiedText className='whitespace-pre-wrap text-sm leading-relaxed [overflow-wrap:anywhere] sm:text-base' text={msg.content.trim()} />}
 										<p className={`mt-1 flex items-center justify-end gap-1 text-right text-[10px] ${isUserMessage ? 'text-black/60' : 'text-gray-400'}`}>
@@ -452,6 +529,19 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					}
 				/>
 			</div>
+
+			{/* Image Preview & Caption Modal */}
+			<ImagePreviewDialog
+				images={stagedImages}
+				maxImages={MAX_STAGED}
+				caption={imageCaption}
+				sending={sendingImages}
+				onCaptionChange={setImageCaption}
+				onAddMore={() => imageRef.current?.click()}
+				onRemove={removeStagedImage}
+				onClose={closeImagePreview}
+				onSend={sendStagedImages}
+			/>
 
 			{/* Voice Message Preview Modal */}
 			<Dialog open={isOpen}>

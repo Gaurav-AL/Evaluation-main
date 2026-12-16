@@ -122,12 +122,18 @@ export const useConversation = (chatId: string) => {
 	const [uploads, setUploads] = useState<{ id: string; label: string }[]>([]);
 
 	const sendFiles = useCallback(
-		async (files: File[] | Blob, type: string) => {
+		async (files: File[] | Blob, type: string, content?: string): Promise<boolean> => {
 			const list = Array.isArray(files) ? files : [files];
-			if (!list.length) return;
-			if (Array.isArray(files) && files.length > 5) return toast.info(`You can only send up to 5 ${type} at a time.`);
+			if (!list.length) return false;
+			if (Array.isArray(files) && files.length > 5) {
+				toast.info(`You can only send up to 5 ${type} at a time.`);
+				return false;
+			}
 			const form = new FormData();
 			form.append('chatId', chatId);
+			form.append('id', makeMessageId());
+			const caption = content?.trim();
+			if (caption) form.append('content', caption.slice(0, 4000));
 			if (Array.isArray(files)) files.forEach((f) => form.append('files', f));
 			else {
 				// A voice note: named after the format the browser recorded, so it plays everywhere
@@ -141,8 +147,10 @@ export const useConversation = (chatId: string) => {
 			try {
 				const { data } = await api.post('/messages/attachments', form, { timeout: 120_000 });
 				setMessages((prev) => mergeMessages(prev, [data.message]));
+				return true;
 			} catch (err) {
 				toast.error(errorMessage(err, `Failed to send ${type}`));
+				return false;
 			} finally {
 				setUploads((prev) => prev.filter((u) => u.id !== uploadId));
 			}
